@@ -1,0 +1,13 @@
+# Small batch run for quick checks.
+#
+# Usage:
+#   ./geant4Xsiggen macros/run_small.mac
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/run/initialize
+/run/beamOn 1000
+

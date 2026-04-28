@@ -1,0 +1,15 @@
+# Batch run for Co-60 Compton-yield timing and 661 keV window sanity check.
+#
+# Usage:
+#   ./geant4Xsiggen macros/run_co60_20k.mac
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/siggen/source/type co60
+/siggen/run/output output/sim_co60_20k
+
+/run/initialize
+/run/beamOn 20000

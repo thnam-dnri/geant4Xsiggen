@@ -1,0 +1,13 @@
+# Batch run: 100k primaries.
+#
+# Usage:
+#   ./geant4Xsiggen macros/run_100k.mac
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/run/initialize
+/run/beamOn 100000
+

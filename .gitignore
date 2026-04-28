@@ -1,0 +1,46 @@
+# Build products
+build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+
+# Generated data and plots
+output/
+*.root
+*.npz
+*.png
+*.pdf
+*.ps
+*.log
+
+# Python environments and caches
+.venv/
+.venv_aoe/
+__pycache__/
+*.py[cod]
+
+# Local editor/agent state
+.claude/
+.vscode/
+.idea/
+project_context.md
+*.ipynb
+
+# Vendored siggen compiled binaries
+siggen/icpc_siggen/aoe_dist
+siggen/icpc_siggen/csv2dat
+siggen/icpc_siggen/dtc
+siggen/icpc_siggen/icpc_fieldgen_opt
+siggen/icpc_siggen/icpc_opt
+siggen/icpc_siggen/mass
+siggen/icpc_siggen/mjd_fieldgen
+siggen/icpc_siggen/mjd_siggen
+siggen/icpc_siggen/speed
+siggen/icpc_siggen/stester
+siggen/icpc_siggen/*.o
+siggen/icpc_siggen/core*
+siggen/icpc_siggen/*.trace
+siggen/icpc_siggen/fom.sec
+siggen/icpc_siggen/3d/
+siggen/icpc_siggen/config_files/
+siggen/icpc_siggen/fields/

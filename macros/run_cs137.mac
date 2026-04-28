@@ -1,0 +1,16 @@
+# Batch run (no UI) for quick spectrum sanity checks.
+#
+# Usage:
+#   ./geant4Xsiggen macros/run_cs137.mac
+#
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/run/initialize
+
+# Default gun is 661.7 keV gamma at z=+100 mm pointing -z.
+/run/beamOn 20000
+
