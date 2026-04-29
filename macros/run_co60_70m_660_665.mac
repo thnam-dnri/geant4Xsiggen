@@ -1,0 +1,20 @@
+# Batch run: Co-60, save only events with total deposited energy in [660, 665] keV.
+#
+# Co-60 is modeled as one gamma per event, randomly 1173.2 or 1332.5 keV.
+#
+# Usage:
+#   ./build/geant4Xsiggen macros/run_co60_70m_660_665.mac
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/siggen/source/type co60
+/siggen/run/output output/sim_co60_70m_660_665
+/siggen/save/min_edep_keV 660
+/siggen/save/max_edep_keV 665
+/siggen/save/raw_label -1
+
+/run/initialize
+/run/beamOn 70000000

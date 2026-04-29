@@ -1,0 +1,15 @@
+# Validation run: Co-60, save only [660, 665] keV deposited-energy events.
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/siggen/source/type co60
+/siggen/run/output output/sim_co60_20k_660_665
+/siggen/save/min_edep_keV 660
+/siggen/save/max_edep_keV 665
+/siggen/save/raw_label -1
+
+/run/initialize
+/run/beamOn 20000

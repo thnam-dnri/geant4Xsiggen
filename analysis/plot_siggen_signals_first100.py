@@ -58,6 +58,51 @@ def run_mjd_siggen(
     return np.asarray([float(v) for v in s], dtype=np.float32)
 
 
+def run_mjd_siggen_event(
+    siggen_bin: Path,
+    config_path: Path,
+    hit_rows: list[tuple[float, float, float, float]],
+    geom: Geometry,
+) -> tuple[np.ndarray | None, int]:
+    if not hit_rows:
+        return None, 0
+    payload = "".join(
+        f"{x_mm:.6f} {y_mm:.6f} {geom.z_g4_to_siggen(z_mm):.6f} {edep_keV:.6f}\n"
+        for x_mm, y_mm, z_mm, edep_keV in hit_rows
+    )
+    res = subprocess.run(
+        [str(siggen_bin), str(config_path)],
+        input=payload,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return run_mjd_siggen_event_fallback(siggen_bin, config_path, hit_rows, geom)
+    values = np.fromstring(res.stdout, sep=" ", dtype=np.float32)
+    if values.size == 0 or values.size % len(hit_rows) != 0:
+        return run_mjd_siggen_event_fallback(siggen_bin, config_path, hit_rows, geom)
+    return values.reshape(len(hit_rows), -1).sum(axis=0, dtype=np.float32), 0
+
+
+def run_mjd_siggen_event_fallback(
+    siggen_bin: Path,
+    config_path: Path,
+    hit_rows: list[tuple[float, float, float, float]],
+    geom: Geometry,
+) -> tuple[np.ndarray | None, int]:
+    wf_sum: np.ndarray | None = None
+    n_fail = 0
+    for x_g4, y_g4, z_g4, edep_keV in hit_rows:
+        z_sig = geom.z_g4_to_siggen(z_g4)
+        wf = run_mjd_siggen(siggen_bin, config_path, x_g4, y_g4, z_sig, edep_keV)
+        if wf is None:
+            n_fail += 1
+            continue
+        wf_sum = wf if wf_sum is None else (wf_sum + wf)
+    return wf_sum, n_fail
+
+
 def apply_preamp(wf_charge: np.ndarray, dt_ns: float, tau_us: float) -> np.ndarray:
     """Simulate charge-sensitive preamp output from a siggen charge signal.
 
@@ -209,6 +254,23 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Write one PNG per event (recommended for inspection).",
     )
+    p.add_argument(
+        "--uncompressed",
+        action="store_true",
+        help="Write NPZ without compression. This is much more memory-safe for large production datasets.",
+    )
+    p.add_argument(
+        "--progress-every",
+        type=int,
+        default=5000,
+        help="Print progress every N selected events. 0 disables progress prints.",
+    )
+    p.add_argument(
+        "--max-plot-waveforms",
+        type=int,
+        default=1000,
+        help="Maximum number of waveforms used in the overlay diagnostic plot.",
+    )
     return p.parse_args()
 
 
@@ -270,112 +332,130 @@ def main() -> None:
 
     _RAW_LABEL_NAMES = {0: "Compton", 1: "Photopeak", 2: "SingleEscape", 3: "DoubleEscape"}
 
-    waveforms: list[np.ndarray] = []
-    wave_event_ids: list[int] = []
-    wave_edep_truth: list[float] = []
-    wave_nhits: list[int] = []
-    wave_fail: list[int] = []
-    wave_labels: list[str] = []
-    wave_raw_labels: list[int] = []
-    summary_lines: list[str] = []
     dt_ns = float(args.dt_ns)
+    pre_samps = int(round(args.pretrigger_us * 1e3 / dt_ns))
+    post_samps = int(round(args.post_onset_us * 1e3 / dt_ns))
+    n_samples = pre_samps + post_samps
 
-    for i, (eid, edep_truth, raw_lbl) in enumerate(zip(event_ids, edeps, raw_labels)):
-        eid_i = int(eid)
-        rows = hits_by_event.get(eid_i, [])
-        if not rows:
-            continue
+    max_events = len(event_ids)
+    waveforms_arr = np.empty((max_events, n_samples), dtype=np.float32)
+    wave_event_ids = np.empty(max_events, dtype=np.int32)
+    wave_edep_truth = np.empty(max_events, dtype=np.float32)
+    wave_nhits = np.empty(max_events, dtype=np.int32)
+    wave_fail = np.empty(max_events, dtype=np.int32)
+    wave_raw_labels = np.empty(max_events, dtype=np.int32)
+    plot_waveforms: list[np.ndarray] = []
+    plot_event_ids: list[int] = []
+    plot_edep_truth: list[float] = []
+    plot_nhits: list[int] = []
+    plot_fail: list[int] = []
+    plot_labels: list[str] = []
+    n_written = 0
+    summary_path = outdir / "summary.txt"
 
-        wf_sum: np.ndarray | None = None
-        n_fail = 0
-        for x_g4, y_g4, z_g4, edep_keV in rows:
-            z_sig = geom.z_g4_to_siggen(z_g4)
-            wf = run_mjd_siggen(siggen_bin, siggen_cfg, x_g4, y_g4, z_sig, edep_keV)
-            if wf is None:
-                n_fail += 1
+    with summary_path.open("w", encoding="utf-8") as summary_f:
+        for i, (eid, edep_truth, raw_lbl) in enumerate(zip(event_ids, edeps, raw_labels)):
+            if args.progress_every > 0 and i > 0 and i % args.progress_every == 0:
+                print(f"processed selected events: {i}/{max_events}; waveforms written: {n_written}", flush=True)
+
+            eid_i = int(eid)
+            rows = hits_by_event.get(eid_i, [])
+            if not rows:
                 continue
-            wf_sum = wf if wf_sum is None else (wf_sum + wf)
-        if wf_sum is None:
-            continue
 
-        # --- Resample from siggen native dt to target dt_ns ---
-        if dt_ns != _SIGGEN_DT_NS:
-            ratio = Fraction(_SIGGEN_DT_NS / dt_ns).limit_denominator(1000)
-            wf_sum = resample_poly(wf_sum, ratio.numerator, ratio.denominator).astype(np.float32)
+            wf_sum, n_fail = run_mjd_siggen_event(siggen_bin, siggen_cfg, rows, geom)
+            if wf_sum is None:
+                continue
 
-        # --- Pre-trigger padding + optional zero-extension for decay tail ---
-        pre_samps = int(round(args.pretrigger_us * 1e3 / dt_ns))
-        wf_padded = np.concatenate([np.zeros(pre_samps, dtype=np.float32), wf_sum])
+            # --- Resample from siggen native dt to target dt_ns ---
+            if dt_ns != _SIGGEN_DT_NS:
+                ratio = Fraction(_SIGGEN_DT_NS / dt_ns).limit_denominator(1000)
+                wf_sum = resample_poly(wf_sum, ratio.numerator, ratio.denominator).astype(np.float32)
 
-        if args.total_window_us > 0.0:
-            total_samps = int(round(args.total_window_us * 1e3 / dt_ns)) + pre_samps
-            if total_samps > len(wf_padded):
-                wf_padded = np.concatenate(
-                    [wf_padded, np.full(total_samps - len(wf_padded), wf_padded[-1], dtype=np.float32)]
-                )
+            # --- Pre-trigger padding + optional zero-extension for decay tail ---
+            wf_padded = np.concatenate([np.zeros(pre_samps, dtype=np.float32), wf_sum])
 
-        # --- Preamp filter ---
-        if args.preamp_tau_us > 0.0:
-            wf_out = apply_preamp(wf_padded, dt_ns, args.preamp_tau_us)
-        else:
-            wf_out = wf_padded
+            if args.total_window_us > 0.0:
+                total_samps = int(round(args.total_window_us * 1e3 / dt_ns)) + pre_samps
+                if total_samps > len(wf_padded):
+                    wf_padded = np.concatenate(
+                        [wf_padded, np.full(total_samps - len(wf_padded), wf_padded[-1], dtype=np.float32)]
+                    )
 
-        # --- Onset detection and windowing ---
-        # Output layout: [pretrigger_us flat baseline | rising edge (onset at threshold) | post_onset_us tail]
-        post_samps = int(round(args.post_onset_us * 1e3 / dt_ns))
-        onset_idxs = np.where(wf_out >= args.onset_threshold)[0]
-        if len(onset_idxs) == 0:
-            continue
-        onset_idx = int(onset_idxs[0])
-        w_start = onset_idx - pre_samps
-        w_stop = onset_idx + post_samps
-        if w_start < 0:
-            wf_win = np.concatenate([np.zeros(-w_start, dtype=np.float32), wf_out[:w_stop]])
-        elif w_stop > len(wf_out):
-            wf_win = np.concatenate([wf_out[w_start:], np.zeros(w_stop - len(wf_out), dtype=np.float32)])
-        else:
-            wf_win = wf_out[w_start:w_stop]
+            # --- Preamp filter ---
+            if args.preamp_tau_us > 0.0:
+                wf_out = apply_preamp(wf_padded, dt_ns, args.preamp_tau_us)
+            else:
+                wf_out = wf_padded
 
-        if args.noise_sigma > 0.0:
-            wf_win = wf_win + rng.normal(0.0, args.noise_sigma, size=wf_win.shape).astype(np.float32)
+            # --- Onset detection and windowing ---
+            # Output layout: [pretrigger_us flat baseline | rising edge (onset at threshold) | post_onset_us tail]
+            onset_idxs = np.where(wf_out >= args.onset_threshold)[0]
+            if len(onset_idxs) == 0:
+                continue
+            onset_idx = int(onset_idxs[0])
+            w_start = onset_idx - pre_samps
+            w_stop = onset_idx + post_samps
+            if w_start < 0:
+                wf_win = np.concatenate([np.zeros(-w_start, dtype=np.float32), wf_out[:w_stop]])
+            elif w_stop > len(wf_out):
+                wf_win = np.concatenate([wf_out[w_start:], np.zeros(w_stop - len(wf_out), dtype=np.float32)])
+            else:
+                wf_win = wf_out[w_start:w_stop]
+            if len(wf_win) != n_samples:
+                wf_fixed = np.zeros(n_samples, dtype=np.float32)
+                n_copy = min(n_samples, len(wf_win))
+                wf_fixed[:n_copy] = wf_win[:n_copy]
+                wf_win = wf_fixed
 
-        lbl_str = _RAW_LABEL_NAMES.get(int(raw_lbl), f"unknown({raw_lbl})")
-        waveforms.append(wf_win)
-        wave_event_ids.append(eid_i)
-        wave_edep_truth.append(float(edep_truth))
-        wave_nhits.append(len(rows))
-        wave_fail.append(n_fail)
-        wave_labels.append(lbl_str)
-        wave_raw_labels.append(int(raw_lbl))
-        summary_lines.append(
-            f"i={i:03d} event_id={eid_i} label={lbl_str} nhits={len(rows)} n_siggen_fail={n_fail} "
-            f"E_dep_truth_keV={float(edep_truth):.3f} onset_ns={onset_idx * dt_ns:.1f} "
-            f"wf_max={float(np.max(wf_win)):.3f}"
-        )
+            if args.noise_sigma > 0.0:
+                wf_win = wf_win + rng.normal(0.0, args.noise_sigma, size=wf_win.shape).astype(np.float32)
 
-    if not waveforms:
+            lbl_str = _RAW_LABEL_NAMES.get(int(raw_lbl), f"unknown({raw_lbl})")
+            waveforms_arr[n_written] = wf_win
+            wave_event_ids[n_written] = eid_i
+            wave_edep_truth[n_written] = float(edep_truth)
+            wave_nhits[n_written] = len(rows)
+            wave_fail[n_written] = n_fail
+            wave_raw_labels[n_written] = int(raw_lbl)
+            if len(plot_waveforms) < max(0, args.max_plot_waveforms):
+                plot_waveforms.append(wf_win.copy())
+                plot_event_ids.append(eid_i)
+                plot_edep_truth.append(float(edep_truth))
+                plot_nhits.append(len(rows))
+                plot_fail.append(n_fail)
+                plot_labels.append(lbl_str)
+            summary_f.write(
+                f"i={i:03d} event_id={eid_i} label={lbl_str} nhits={len(rows)} n_siggen_fail={n_fail} "
+                f"E_dep_truth_keV={float(edep_truth):.3f} onset_ns={onset_idx * dt_ns:.1f} "
+                f"wf_max={float(np.max(wf_win)):.3f}\n"
+            )
+            n_written += 1
+
+    if n_written == 0:
         raise SystemExit("No waveforms generated (no hits reached onset threshold?)")
+    print(f"finished conversion: waveforms written {n_written}/{max_events}", flush=True)
 
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     # Onset is always at pretrigger_us into the windowed waveform.
-    n = len(waveforms)
+    n = n_written
     onset_us = args.pretrigger_us
-    t_us = np.arange(len(waveforms[0]), dtype=np.float32) * dt_ns / 1e3
+    t_us = np.arange(n_samples, dtype=np.float32) * dt_ns / 1e3
 
     # Overlay plot (all waveforms)
     fig = plt.figure(figsize=(12, 7))
     ax = fig.add_subplot(1, 1, 1)
-    for wf in waveforms:
+    for wf in plot_waveforms:
         ax.plot(t_us[: len(wf)], wf, lw=0.7, alpha=0.25, color="tab:blue")
     ax.axvline(onset_us, color="tab:red", lw=1.2, ls="--", alpha=0.7, label=f"onset ({onset_us:.0f} μs)")
     preamp_label = f"  +preamp τ={args.preamp_tau_us:.0f} μs" if args.preamp_tau_us > 0 else ""
     ax.set_title(
         f"Siggen Signals (Summed Hits){preamp_label} — "
         f"window: {args.pretrigger_us:.0f} μs baseline + {args.post_onset_us:.0f} μs tail  "
-        f"(n={n})"
+        f"(n={n}, plotted={len(plot_waveforms)})"
     )
     ax.set_xlabel("Time (μs)")
     ax.set_ylabel("Amplitude (arb.)")
@@ -386,18 +466,18 @@ def main() -> None:
     plt.close(fig)
 
     # Grid plot — small thumbnails; keep it for at-a-glance checks.
-    n_grid = min(100, n)
+    n_grid = min(100, len(plot_waveforms))
     ncol = 10
     nrow = int(np.ceil(n_grid / ncol))
     fig = plt.figure(figsize=(18, 2.0 * nrow))
     for k in range(n_grid):
         ax = fig.add_subplot(nrow, ncol, k + 1)
-        wf = waveforms[k]
+        wf = plot_waveforms[k]
         ax.plot(t_us[: len(wf)], wf, lw=0.8, color="black")
         ax.axvline(onset_us, color="tab:red", lw=0.6, ls="--", alpha=0.8)
         ax.set_xticks([])
         ax.set_yticks([])
-        ax.set_title(f"{wave_event_ids[k]}\n{wave_labels[k]}", fontsize=7)
+        ax.set_title(f"{plot_event_ids[k]}\n{plot_labels[k]}", fontsize=7)
     fig.suptitle(
         f"Siggen Signals — {args.pretrigger_us:.0f} μs baseline + {args.post_onset_us:.0f} μs tail",
         y=0.995,
@@ -410,7 +490,7 @@ def main() -> None:
         ind_dir = outdir / "individual"
         ind_dir.mkdir(parents=True, exist_ok=True)
         for k in range(n_grid):
-            wf = waveforms[k]
+            wf = plot_waveforms[k]
             t_wf = np.arange(len(wf), dtype=np.float32) * dt_ns / 1e3  # μs
 
             fig, ax = plt.subplots(figsize=(11.5, 4.5))
@@ -419,9 +499,9 @@ def main() -> None:
                        label=f"onset ({onset_us:.0f} μs)")
             ax.axhline(0.0, color="gray", lw=0.7, ls="--")
             ax.set_title(
-                f"event_id={wave_event_ids[k]}  [{wave_labels[k]}]  "
-                f"E_dep_truth={wave_edep_truth[k]:.1f} keV  "
-                f"nhits={wave_nhits[k]}  siggen_fail={wave_fail[k]}\n"
+                f"event_id={plot_event_ids[k]}  [{plot_labels[k]}]  "
+                f"E_dep_truth={plot_edep_truth[k]:.1f} keV  "
+                f"nhits={plot_nhits[k]}  siggen_fail={plot_fail[k]}\n"
                 f"window: {args.pretrigger_us:.0f} μs baseline + {args.post_onset_us:.0f} μs tail"
             )
             ax.set_xlabel("Time (μs)")
@@ -429,10 +509,8 @@ def main() -> None:
             ax.grid(True, alpha=0.25)
             ax.legend(loc="upper right", fontsize=9)
             fig.tight_layout()
-            fig.savefig(ind_dir / f"siggen_event_{wave_event_ids[k]:06d}.png", dpi=180)
+            fig.savefig(ind_dir / f"siggen_event_{plot_event_ids[k]:06d}.png", dpi=180)
             plt.close(fig)
-
-    (outdir / "summary.txt").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
 
     # Save waveform dataset.
     # waveforms : float32 (N, n_samples)  — 4 ns/sample, 6 μs baseline + rising edge + 5 μs tail
@@ -442,9 +520,10 @@ def main() -> None:
     # event_id  : int32  (N,)
     # edep_keV  : float32 (N,)
     npz_path = outdir / "waveforms.npz"
-    raw_lbl_arr = np.array(wave_raw_labels, dtype=np.int32)
-    wf_arr = np.stack(waveforms).astype(np.float32)
-    np.savez_compressed(
+    wf_arr = waveforms_arr[:n_written]
+    raw_lbl_arr = wave_raw_labels[:n_written]
+    save_npz = np.savez if args.uncompressed else np.savez_compressed
+    save_npz(
         npz_path,
         waveforms=wf_arr,
         raw_label=raw_lbl_arr,
@@ -453,8 +532,8 @@ def main() -> None:
             if args.force_label is not None
             else (raw_lbl_arr == 1).astype(np.int32)
         ),
-        event_id=np.array(wave_event_ids, dtype=np.int32),
-        edep_keV=np.array(wave_edep_truth, dtype=np.float32),
+        event_id=wave_event_ids[:n_written],
+        edep_keV=wave_edep_truth[:n_written],
         source=np.full(len(raw_lbl_arr), args.source_name, dtype="U16"),
     )
 

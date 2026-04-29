@@ -19,6 +19,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--emax-kev", type=float, default=666.7)
     p.add_argument("--n-per-class", type=int, default=0, help="0 = use the smaller available class size.")
     p.add_argument("--seed", type=int, default=12345)
+    p.add_argument("--uncompressed", action="store_true", help="Write NPZ without compression for large datasets.")
     return p.parse_args()
 
 
@@ -66,7 +67,8 @@ def main() -> None:
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
+    save_npz = np.savez if args.uncompressed else np.savez_compressed
+    save_npz(
         out,
         waveforms=waveforms[order],
         raw_label=raw_label[order],

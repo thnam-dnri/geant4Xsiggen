@@ -6,11 +6,12 @@
 #include <vector>
 
 class G4Event;
+class G4GenericMessenger;
 
 class EventAction final : public G4UserEventAction {
  public:
-  EventAction() = default;
-  ~EventAction() override = default;
+  EventAction();
+  ~EventAction() override;
 
   void BeginOfEventAction(const G4Event* event) override;
   void EndOfEventAction(const G4Event* event) override;
@@ -39,4 +40,9 @@ class EventAction final : public G4UserEventAction {
   int fEventId = -1;
   double fEdep = 0.0;
   std::vector<HitRow> fHits;
+
+  G4GenericMessenger* fMessenger = nullptr;
+  double fSaveMinEdepKeV = 50.0;
+  double fSaveMaxEdepKeV = -1.0;
+  int fSaveRawLabel = -1;
 };

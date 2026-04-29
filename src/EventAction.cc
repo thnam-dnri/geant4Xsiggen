@@ -2,11 +2,24 @@
 
 #include <G4AnalysisManager.hh>
 #include <G4Event.hh>
+#include <G4GenericMessenger.hh>
 #include <G4PrimaryParticle.hh>
 #include <G4PrimaryVertex.hh>
 #include <G4SystemOfUnits.hh>
 
 #include <cmath>
+
+EventAction::EventAction() {
+  fMessenger = new G4GenericMessenger(this, "/siggen/save/", "Event save filters");
+  fMessenger->DeclareProperty("min_edep_keV", fSaveMinEdepKeV, "Minimum total deposited energy to save (keV)");
+  fMessenger->DeclareProperty("max_edep_keV", fSaveMaxEdepKeV, "Maximum total deposited energy to save (keV); <0 disables");
+  fMessenger->DeclareProperty("raw_label", fSaveRawLabel, "Required raw_label to save; -1 saves any label");
+}
+
+EventAction::~EventAction() {
+  delete fMessenger;
+  fMessenger = nullptr;
+}
 
 void EventAction::AddHit(
     double x_mm,
@@ -35,11 +48,7 @@ void EventAction::BeginOfEventAction(const G4Event*) {
 
 void EventAction::EndOfEventAction(const G4Event* event) {
   fEventId = event ? event->GetEventID() : -1;
-  constexpr double kMinEdepKeV = 50.0;
   const double edep_keV = fEdep / keV;
-  if (edep_keV < kMinEdepKeV) {
-    return;
-  }
 
   // Primary energy (keV). Assumes 1 primary gamma per event.
   double eprimary_keV = 0.0;
@@ -63,6 +72,16 @@ void EventAction::EndOfEventAction(const G4Event* event) {
     raw_label = 3;  // double escape
   }
   const int label = (raw_label == 1) ? 1 : 0;
+
+  if (edep_keV < fSaveMinEdepKeV) {
+    return;
+  }
+  if (fSaveMaxEdepKeV >= 0.0 && edep_keV > fSaveMaxEdepKeV) {
+    return;
+  }
+  if (fSaveRawLabel >= 0 && raw_label != fSaveRawLabel) {
+    return;
+  }
 
   auto* man = G4AnalysisManager::Instance();
   constexpr int kEventsNtupleId = 0;

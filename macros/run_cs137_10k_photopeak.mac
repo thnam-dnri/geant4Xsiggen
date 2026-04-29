@@ -1,0 +1,15 @@
+# Validation run: Cs-137, save only photopeak events.
+
+/control/verbose 0
+/run/verbose 0
+/event/verbose 0
+/tracking/verbose 0
+
+/siggen/source/type cs137
+/siggen/run/output output/sim_cs137_10k_photopeak
+/siggen/save/min_edep_keV 0
+/siggen/save/max_edep_keV -1
+/siggen/save/raw_label 1
+
+/run/initialize
+/run/beamOn 10000
