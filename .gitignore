@@ -16,6 +16,7 @@ output/
 # Python environments and caches
 .venv/
 .venv_aoe/
+.venv_cnn/
 __pycache__/
 *.py[cod]
 

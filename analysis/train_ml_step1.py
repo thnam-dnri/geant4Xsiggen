@@ -12,6 +12,7 @@ Evaluation:
   - ROC-AUC, PR-AUC
   - PP survival at matched Compton rejection (baseline: 46.2% rejection)
   - Compton rejection at matched PP survival (baseline: 73.1% survival)
+  - Out-of-fold score export for error analysis
 """
 from __future__ import annotations
 
@@ -61,6 +62,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--outdir", default="output/ml_step1_benchmark")
     parser.add_argument("--n-splits", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--fp-top-frac",
+        type=float,
+        default=0.05,
+        help="Fraction of Compton-labeled events to export as the most confident false positives per model.",
+    )
     parser.add_argument(
         "--feature-set",
         choices=["all", "energy_independent"],
@@ -129,6 +136,74 @@ def build_models(seed: int) -> dict[str, object]:
     }
 
 
+def write_oof_error_exports(
+    outdir: Path,
+    dataset: np.lib.npyio.NpzFile,
+    model_names: list[str],
+    oof_scores: dict[str, np.ndarray],
+    fold_id: np.ndarray,
+    fp_top_frac: float,
+) -> list[str]:
+    y = dataset["label"].astype(np.int32)
+    event_id = dataset["event_id"].astype(np.int64) if "event_id" in dataset else np.arange(len(y), dtype=np.int64)
+    raw_label = dataset["raw_label"].astype(np.int32) if "raw_label" in dataset else np.full(len(y), -1, dtype=np.int32)
+    edep_kev = dataset["edep_keV"].astype(np.float32) if "edep_keV" in dataset else np.full(len(y), np.nan, dtype=np.float32)
+    dataset_index = np.arange(len(y), dtype=np.int64)
+    score_matrix = np.column_stack([oof_scores[name] for name in model_names]).astype(np.float32)
+
+    np.savez_compressed(
+        outdir / "oof_predictions.npz",
+        dataset_index=dataset_index,
+        event_id=event_id,
+        raw_label=raw_label,
+        label=y,
+        edep_keV=edep_kev,
+        fold=fold_id,
+        model_names=np.asarray(model_names, dtype=object),
+        scores=score_matrix,
+    )
+
+    fp_count = max(1, int(np.ceil(np.count_nonzero(y == 0) * fp_top_frac)))
+    exported = ["  " + str(outdir / "oof_predictions.npz")]
+
+    for model_col, model_name in enumerate(model_names):
+        scores = score_matrix[:, model_col]
+        co_idx = np.flatnonzero(y == 0)
+        ranked = co_idx[np.argsort(scores[co_idx])[::-1]][:fp_count]
+        path = outdir / f"confident_false_positives_{model_name}.csv"
+        with path.open("w", newline="") as f:
+            fieldnames = [
+                "rank",
+                "dataset_index",
+                "event_id",
+                "fold",
+                "label",
+                "raw_label",
+                "edep_keV",
+                "score_photopeak",
+                "top_fraction",
+            ]
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for rank, idx in enumerate(ranked, start=1):
+                writer.writerow(
+                    {
+                        "rank": rank,
+                        "dataset_index": int(idx),
+                        "event_id": int(event_id[idx]),
+                        "fold": int(fold_id[idx]),
+                        "label": int(y[idx]),
+                        "raw_label": int(raw_label[idx]),
+                        "edep_keV": float(edep_kev[idx]),
+                        "score_photopeak": float(scores[idx]),
+                        "top_fraction": float(fp_top_frac),
+                    }
+                )
+        exported.append("  " + str(path))
+
+    return exported
+
+
 def main() -> None:
     args = parse_args()
     outdir = Path(args.outdir)
@@ -171,11 +246,13 @@ def main() -> None:
     skf = StratifiedKFold(n_splits=args.n_splits, shuffle=True, random_state=args.seed)
     model_names = list(build_models(args.seed).keys())
     oof_scores: dict[str, np.ndarray] = {name: np.zeros(len(y), dtype=np.float32) for name in model_names}
+    fold_id = np.zeros(len(y), dtype=np.int16)
     fold_rows: list[dict[str, float | int | str]] = []
 
     for fold_idx, (tr_idx, va_idx) in enumerate(skf.split(X, y), start=1):
         X_tr, X_va = X[tr_idx], X[va_idx]
         y_tr, y_va = y[tr_idx], y[va_idx]
+        fold_id[va_idx] = fold_idx
 
         print(f"Fold {fold_idx}/{args.n_splits}: train={len(tr_idx)} val={len(va_idx)}")
 
@@ -234,6 +311,15 @@ def main() -> None:
         writer = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
         writer.writeheader()
         writer.writerows(summary_rows)
+
+    error_export_lines = write_oof_error_exports(
+        outdir=outdir,
+        dataset=dataset,
+        model_names=model_names,
+        oof_scores=oof_scores,
+        fold_id=fold_id,
+        fp_top_frac=args.fp_top_frac,
+    )
 
     fig, ax = plt.subplots(figsize=(7.5, 6))
     for model_name, scores in oof_scores.items():
@@ -325,6 +411,7 @@ def main() -> None:
             "Artifacts:",
             f"  {outdir / 'cv_fold_metrics.csv'}",
             f"  {outdir / 'cv_summary.csv'}",
+            *error_export_lines,
             f"  {outdir / 'roc_oof.png'}",
             f"  {outdir / 'pr_oof.png'}",
         ]
